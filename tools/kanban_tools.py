@@ -176,6 +176,26 @@ def _connect(board: Optional[str] = None):
     return kb, kb.connect(board=board)
 
 
+def _get_session_env(name: str, default: str = "") -> str:
+    try:
+        from gateway.session_context import get_session_env
+        return get_session_env(name, default)
+    except Exception:
+        return os.environ.get(name, default)
+
+
+def _current_profile_name(default: str = "worker") -> str:
+    for env_name in ("HERMES_PROFILE_NAME", "HERMES_PROFILE"):
+        value = os.environ.get(env_name)
+        if value:
+            return value
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        return get_active_profile_name() or default
+    except Exception:
+        return default
+
+
 # ---------------------------------------------------------------------------
 # Runtime-activity → board-heartbeat bridge (#31752)
 # ---------------------------------------------------------------------------
@@ -720,18 +740,18 @@ def _handle_comment(args: dict, **kw) -> str:
         return tool_error(f"kanban_comment: {e}")
 
 
-def _handle_create(args: dict, **kw) -> str:
-    """Create a child task. Orchestrator workers use this to fan out.
+def _create_task(args: dict) -> dict[str, Any]:
+    """Create a child task and return structured creation details.
 
     ``parents`` can be a list of task ids; dependency-gated promotion
     works as usual.
     """
     title = args.get("title")
     if not title or not str(title).strip():
-        return tool_error("title is required")
+        raise ValueError("title is required")
     assignee = args.get("assignee")
     if not assignee:
-        return tool_error(
+        raise ValueError(
             "assignee is required — name the profile that should execute this "
             "task (the dispatcher will only spawn tasks with an assignee)"
         )
@@ -757,7 +777,7 @@ def _handle_create(args: dict, **kw) -> str:
         workspace_kind = "scratch"
     triage, bool_error = _parse_bool_arg(args, "triage")
     if bool_error:
-        return tool_error(bool_error)
+        raise ValueError(bool_error)
     idempotency_key = args.get("idempotency_key")
     max_runtime_seconds = args.get("max_runtime_seconds")
     initial_status = args.get("initial_status") or "running"
@@ -766,17 +786,17 @@ def _handle_create(args: dict, **kw) -> str:
         # Accept a single skill name as a string for convenience.
         skills = [skills]
     if skills is not None and not isinstance(skills, (list, tuple)):
-        return tool_error(
+        raise ValueError(
             f"skills must be a list of skill names, got {type(skills).__name__}"
         )
     goal_mode, goal_bool_error = _parse_bool_arg(args, "goal_mode")
     if goal_bool_error:
-        return tool_error(goal_bool_error)
+        raise ValueError(goal_bool_error)
     goal_max_turns = args.get("goal_max_turns")
     if isinstance(parents, str):
         parents = [parents]
     if not isinstance(parents, (list, tuple)):
-        return tool_error(
+        raise ValueError(
             f"parents must be a list of task ids, got {type(parents).__name__}"
         )
     board = args.get("board")
@@ -814,21 +834,98 @@ def _handle_create(args: dict, **kw) -> str:
                     int(goal_max_turns) if goal_max_turns is not None else None
                 ),
                 initial_status=str(initial_status),
-                created_by=os.environ.get("HERMES_PROFILE") or "worker",
+                created_by=_current_profile_name(),
                 session_id=session_id,
             )
             new_task = kb.get_task(conn, new_tid)
+            return {
+                "kb": kb,
+                "conn": conn,
+                "task_id": new_tid,
+                "status": new_task.status if new_task else None,
+                "board": board,
+            }
+        except Exception:
+            conn.close()
+            raise
+    except ValueError:
+        raise
+
+
+def _handle_create(args: dict, **kw) -> str:
+    """Create a child task. Orchestrator workers use this to fan out."""
+    try:
+        result = _create_task(args)
+        try:
             return _ok(
-                task_id=new_tid,
-                status=new_task.status if new_task else None,
+                task_id=result["task_id"],
+                status=result["status"],
             )
         finally:
-            conn.close()
+            result["conn"].close()
     except ValueError as e:
         return tool_error(f"kanban_create: {e}")
     except Exception as e:
         logger.exception("kanban_create failed")
         return tool_error(f"kanban_create: {e}")
+
+
+def _handle_create_subscribed(args: dict, **kw) -> str:
+    """Create a task and subscribe the originating gateway chat to terminal events."""
+    try:
+        result = _create_task(args)
+        conn = result["conn"]
+        try:
+            platform = _get_session_env("HERMES_SESSION_PLATFORM", "").strip().lower()
+            chat_id = _get_session_env("HERMES_SESSION_CHAT_ID", "").strip()
+            thread_id = _get_session_env("HERMES_SESSION_THREAD_ID", "").strip()
+            user_id = _get_session_env("HERMES_SESSION_USER_ID", "").strip()
+            notifier_profile = (
+                args.get("notifier_profile")
+                or _current_profile_name()
+            )
+            subscribed = False
+            notify: dict[str, Any] = {}
+            reason = None
+            if platform and chat_id:
+                result["kb"].add_notify_sub(
+                    conn,
+                    task_id=result["task_id"],
+                    platform=platform,
+                    chat_id=chat_id,
+                    thread_id=thread_id or None,
+                    user_id=user_id or None,
+                    notifier_profile=str(notifier_profile),
+                )
+                subscribed = True
+                notify = {
+                    "platform": platform,
+                    "chat_id": chat_id,
+                    "notifier_profile": str(notifier_profile),
+                }
+                if thread_id:
+                    notify["thread_id"] = thread_id
+                if user_id:
+                    notify["user_id"] = user_id
+            else:
+                reason = "no gateway source in session context"
+            fields = {
+                "task_id": result["task_id"],
+                "status": result["status"],
+                "subscribed": subscribed,
+            }
+            if notify:
+                fields["notify"] = notify
+            if reason:
+                fields["reason"] = reason
+            return _ok(**fields)
+        finally:
+            conn.close()
+    except ValueError as e:
+        return tool_error(f"kanban_create_subscribed: {e}")
+    except Exception as e:
+        logger.exception("kanban_create_subscribed failed")
+        return tool_error(f"kanban_create_subscribed: {e}")
 
 
 def _handle_unblock(args: dict, **kw) -> str:
@@ -1306,6 +1403,32 @@ KANBAN_CREATE_SCHEMA = {
     },
 }
 
+KANBAN_CREATE_SUBSCRIBED_SCHEMA = {
+    "name": "kanban_create_subscribed",
+    "description": (
+        "Create a new kanban task and subscribe the originating gateway chat "
+        "to terminal task events. Use this from gateway-facing orchestrator "
+        "profiles when the user expects an async task result to be pushed "
+        "back to the same chat after the assigned worker completes, blocks, "
+        "crashes, gives up, or times out. It preserves kanban_create semantics "
+        "but also writes a notification subscription for the current "
+        "HERMES_SESSION_* context."
+    ),
+    "parameters": {
+        **KANBAN_CREATE_SCHEMA["parameters"],
+        "properties": {
+            **KANBAN_CREATE_SCHEMA["parameters"]["properties"],
+            "notifier_profile": {
+                "type": "string",
+                "description": (
+                    "Profile whose gateway should deliver the notification. "
+                    "Defaults to the current HERMES_PROFILE."
+                ),
+            },
+        },
+    },
+}
+
 KANBAN_UNBLOCK_SCHEMA = {
     "name": "kanban_unblock",
     "description": (
@@ -1409,6 +1532,15 @@ registry.register(
     schema=KANBAN_CREATE_SCHEMA,
     handler=_handle_create,
     check_fn=_check_kanban_mode,
+    emoji="➕",
+)
+
+registry.register(
+    name="kanban_create_subscribed",
+    toolset="kanban",
+    schema=KANBAN_CREATE_SUBSCRIBED_SCHEMA,
+    handler=_handle_create_subscribed,
+    check_fn=_check_kanban_orchestrator_mode,
     emoji="➕",
 )
 

@@ -485,6 +485,53 @@ async def test_gateway_create_autosubscribes_on_explicit_board(kanban_home):
         conn.close()
 
 
+def test_kanban_create_subscribed_tool_adds_gateway_subscription(
+    kanban_home, monkeypatch
+):
+    import json
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from tools import kanban_tools as kt
+
+    monkeypatch.setenv("HERMES_PROFILE", "ceo")
+    tokens = set_session_vars(
+        platform="telegram",
+        chat_id="chat1",
+        thread_id="th1",
+        user_id="u1",
+        session_key="agent:main:telegram:dm:chat1",
+        session_id="sess1",
+    )
+    try:
+        out = kt._handle_create_subscribed({
+            "title": "hello",
+            "assignee": "default",
+        })
+    finally:
+        clear_session_vars(tokens)
+
+    payload = json.loads(out)
+    assert payload["ok"] is True
+    assert payload["subscribed"] is True
+    assert payload["notify"]["platform"] == "telegram"
+    assert payload["notify"]["chat_id"] == "chat1"
+    assert payload["notify"]["thread_id"] == "th1"
+    assert payload["notify"]["user_id"] == "u1"
+    assert payload["notify"]["notifier_profile"] == "ceo"
+
+    conn = kb.connect()
+    try:
+        subs = kb.list_notify_subs(conn, payload["task_id"])
+    finally:
+        conn.close()
+
+    assert len(subs) == 1
+    assert subs[0]["platform"] == "telegram"
+    assert subs[0]["chat_id"] == "chat1"
+    assert subs[0]["thread_id"] == "th1"
+    assert subs[0]["user_id"] == "u1"
+    assert subs[0]["notifier_profile"] == "ceo"
+
+
 @pytest.mark.asyncio
 async def test_notifier_uploads_artifacts_on_completion(kanban_home, tmp_path, monkeypatch):
     """When a completed event carries ``artifacts`` in its payload, the
