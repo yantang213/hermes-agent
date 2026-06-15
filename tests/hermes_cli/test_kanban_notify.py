@@ -79,6 +79,64 @@ async def test_notifier_unsubs_after_completed_event(kanban_home):
 
 
 @pytest.mark.asyncio
+async def test_notifier_retries_when_adapter_returns_failed_send_result(kanban_home):
+    """A platform send can fail by returning ``SendResult(success=False)``
+    instead of raising. The notifier must treat that as a failed delivery:
+    rewind the claimed cursor and keep the subscription for a later retry.
+    """
+    import hermes_cli.kanban_db as kb
+    from gateway.config import Platform
+    from gateway.platforms.base import SendResult
+    from gateway.run import GatewayRunner
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="test task", assignee="worker1")
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
+        kb.complete_task(conn, tid, result="completed by agent")
+    finally:
+        conn.close()
+
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+    runner._kanban_sub_fail_counts = {}
+
+    fake_adapter = MagicMock()
+
+    async def _send_failed_and_stop(chat_id, msg, metadata=None):
+        runner._running = False
+        return SendResult(success=False, error="telegram send rejected")
+
+    fake_adapter.send = AsyncMock(side_effect=_send_failed_and_stop)
+    runner.adapters = {Platform.TELEGRAM: fake_adapter}
+
+    _orig_sleep = asyncio.sleep
+
+    async def _fast_sleep(_):
+        await _orig_sleep(0)
+
+    with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
+        await asyncio.wait_for(
+            runner._kanban_notifier_watcher(interval=1),
+            timeout=10.0,
+        )
+
+    fake_adapter.send.assert_called_once()
+
+    conn = kb.connect()
+    try:
+        subs = kb.list_notify_subs(conn, tid)
+    finally:
+        conn.close()
+
+    assert len(subs) == 1
+    assert int(subs[0]["last_event_id"]) == 0
+    assert runner._kanban_sub_fail_counts[
+        (tid, "telegram", "chat1", "")
+    ] == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ["gave_up", "crashed", "timed_out"])
 async def test_notifier_unsubs_after_abnormal_events(kind, kanban_home):
     """
