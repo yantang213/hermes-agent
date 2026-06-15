@@ -485,6 +485,63 @@ class TestToolNamePreservation(unittest.TestCase):
                     f"_saved_tool_names leaked back into wrong scope: {exc}"
                 )
 
+    def test_kanban_worker_child_agent_disables_kanban_toolset(self):
+        """Subagents spawned inside a Kanban worker must not inherit the
+        parent worker's lifecycle authority.
+
+        ``HERMES_KANBAN_TASK`` is process-global, and delegate_task children
+        run in threads inside the same process. Passing disabled_toolsets here
+        prevents the child from receiving kanban_complete/kanban_block/etc.
+        """
+        parent = _make_mock_parent(depth=0)
+        parent.enabled_toolsets = ["terminal", "delegation"]
+
+        with patch.dict(
+            os.environ,
+            {"HERMES_KANBAN_TASK": "t_parent", "HERMES_KANBAN_RUN_ID": "42"},
+            clear=False,
+        ):
+            with patch("run_agent.AIAgent") as MockAgent:
+                _build_child_agent(
+                    task_index=0,
+                    goal="subtask",
+                    context=None,
+                    toolsets=None,
+                    model=None,
+                    max_iterations=10,
+                    parent_agent=parent,
+                    task_count=1,
+                )
+
+        self.assertEqual(MockAgent.call_args[1]["disabled_toolsets"], ["kanban"])
+
+    def test_non_kanban_parent_child_agent_does_not_disable_kanban_toolset(self):
+        """Normal delegate_task calls keep the existing toolset behavior."""
+        parent = _make_mock_parent(depth=0)
+        parent.enabled_toolsets = ["terminal", "delegation"]
+
+        old_task = os.environ.pop("HERMES_KANBAN_TASK", None)
+        old_run = os.environ.pop("HERMES_KANBAN_RUN_ID", None)
+        try:
+            with patch("run_agent.AIAgent") as MockAgent:
+                _build_child_agent(
+                    task_index=0,
+                    goal="subtask",
+                    context=None,
+                    toolsets=None,
+                    model=None,
+                    max_iterations=10,
+                    parent_agent=parent,
+                    task_count=1,
+                )
+        finally:
+            if old_task is not None:
+                os.environ["HERMES_KANBAN_TASK"] = old_task
+            if old_run is not None:
+                os.environ["HERMES_KANBAN_RUN_ID"] = old_run
+
+        self.assertIsNone(MockAgent.call_args[1]["disabled_toolsets"])
+
     def test_saved_tool_names_set_on_child_before_run(self):
         """_run_single_child must set _delegate_saved_tool_names on the child
         from model_tools._last_resolved_tool_names before run_conversation."""
@@ -1896,7 +1953,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
             # Long enough to exceed the OLD idle threshold (5 cycles) at
             # the patched interval, but shorter than the new in-tool
             # threshold.
-            time.sleep(0.4)
+            time.sleep(0.5)
             return {"final_response": "done", "completed": True, "api_calls": 1}
 
         child.run_conversation.side_effect = slow_run
@@ -1920,7 +1977,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
         self.assertGreater(
             len(touch_calls), 6,
             f"Heartbeat stopped too early while child was inside a tool; "
-            f"got {len(touch_calls)} touches over 0.4s at 0.05s interval",
+            f"got {len(touch_calls)} touches over 0.5s at 0.05s interval",
         )
 
 

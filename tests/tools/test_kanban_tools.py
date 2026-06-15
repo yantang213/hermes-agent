@@ -87,6 +87,33 @@ def test_kanban_worker_env_overrides_profile_toolset_filter(monkeypatch, tmp_pat
     assert "kanban_list" not in names
 
 
+def test_disabled_kanban_toolset_suppresses_worker_env_auto_add(monkeypatch, tmp_path):
+    """delegate_task children inside a worker use disabled_toolsets=['kanban'].
+
+    The worker env normally auto-adds kanban lifecycle tools, but the disabled
+    toolset subtraction must still win so subagents cannot complete the parent
+    task just because they inherited HERMES_KANBAN_TASK.
+    """
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fake")
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    import tools.kanban_tools  # ensure registered
+    from model_tools import _clear_tool_defs_cache, get_tool_definitions
+    from tools.registry import invalidate_check_fn_cache
+
+    invalidate_check_fn_cache()
+    _clear_tool_defs_cache()
+    schema = get_tool_definitions(
+        enabled_toolsets=["terminal"],
+        disabled_toolsets=["kanban"],
+        quiet_mode=True,
+    )
+    names = {s["function"].get("name") for s in schema if "function" in s}
+    assert not {n for n in names if n and n.startswith("kanban_")}
+
+
 def test_worker_with_kanban_toolset_still_hides_board_routing(monkeypatch, tmp_path):
     """Task scope wins over profile config for board-routing tools.
 
