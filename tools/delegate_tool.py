@@ -1099,6 +1099,13 @@ def _build_child_agent(
         effective_provider = "copilot-acp"
         effective_api_mode = "chat_completions"
 
+    child_disabled_toolsets = None
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        # delegate_task children run in threads and inherit process-global
+        # HERMES_KANBAN_TASK / HERMES_KANBAN_RUN_ID. Do not let a child
+        # receive kanban lifecycle tools and complete the parent worker's task.
+        child_disabled_toolsets = ["kanban"]
+
     # Resolve reasoning config: delegation override > parent inherit
     parent_reasoning = getattr(parent_agent, "reasoning_config", None)
     child_reasoning = parent_reasoning
@@ -1159,6 +1166,7 @@ def _build_child_agent(
         prefill_messages=getattr(parent_agent, "prefill_messages", None),
         fallback_model=parent_fallback,
         enabled_toolsets=child_toolsets,
+        disabled_toolsets=child_disabled_toolsets,
         quiet_mode=True,
         ephemeral_system_prompt=child_prompt,
         log_prefix=f"[subagent-{task_index}]",
