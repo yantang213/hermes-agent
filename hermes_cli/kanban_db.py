@@ -795,6 +795,11 @@ class Task:
     # Goal-loop turn budget for ``goal_mode`` workers. ``None`` falls
     # through to the goals engine default (``goals.DEFAULT_MAX_TURNS``).
     goal_max_turns: Optional[int] = None
+    # When true, a worker's ``kanban_complete`` call submits a verification
+    # attempt instead of finalizing the task. The goal-mode verifier must
+    # approve before the task can transition to done.
+    require_verifier_before_complete: bool = False
+    verifier: Optional[str] = None
     # Originating chat/agent session id, when the task was created from
     # within an agent loop that propagated ``HERMES_SESSION_ID``. NULL for
     # tasks created from the CLI, the dashboard, or any path that doesn't
@@ -872,6 +877,17 @@ class Task:
             ),
             goal_max_turns=(
                 row["goal_max_turns"] if "goal_max_turns" in keys and row["goal_max_turns"] else None
+            ),
+            require_verifier_before_complete=(
+                bool(row["require_verifier_before_complete"])
+                if (
+                    "require_verifier_before_complete" in keys
+                    and row["require_verifier_before_complete"]
+                )
+                else False
+            ),
+            verifier=(
+                row["verifier"] if "verifier" in keys and row["verifier"] else None
             ),
             session_id=(
                 row["session_id"] if "session_id" in keys else None
@@ -1032,6 +1048,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Goal-loop turn budget for ``goal_mode`` workers. NULL = use the
     -- goals-engine default.
     goal_max_turns       INTEGER,
+    -- When 1, worker kanban_complete calls are treated as verification
+    -- attempts and the goal-mode verifier must approve before final done.
+    require_verifier_before_complete INTEGER NOT NULL DEFAULT 0,
+    -- Verifier profile/id that owns completion approval for reviewed tasks.
+    verifier             TEXT,
     -- Originating chat/agent session id when the task was created from
     -- inside an agent loop that propagated ``HERMES_SESSION_ID``. NULL
     -- for tasks created from the CLI, dashboard, or any path that doesn't
@@ -1684,6 +1705,17 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             conn, "tasks", "goal_max_turns", "goal_max_turns INTEGER"
         )
 
+    if "require_verifier_before_complete" not in cols:
+        _add_column_if_missing(
+            conn,
+            "tasks",
+            "require_verifier_before_complete",
+            "require_verifier_before_complete INTEGER NOT NULL DEFAULT 0",
+        )
+
+    if "verifier" not in cols:
+        _add_column_if_missing(conn, "tasks", "verifier", "verifier TEXT")
+
     if "session_id" not in cols:
         # Originating agent/chat session id, populated when the task is
         # created from within an agent loop that propagated
@@ -2069,6 +2101,8 @@ def create_task(
     max_retries: Optional[int] = None,
     goal_mode: bool = False,
     goal_max_turns: Optional[int] = None,
+    require_verifier_before_complete: bool = False,
+    verifier: Optional[str] = None,
     initial_status: str = "running",
     session_id: Optional[str] = None,
     board: Optional[str] = None,
@@ -2108,6 +2142,17 @@ def create_task(
         raise ValueError(
             f"workspace_kind must be one of {sorted(VALID_WORKSPACE_KINDS)}, "
             f"got {workspace_kind!r}"
+        )
+    require_verifier_before_complete = bool(require_verifier_before_complete)
+    if verifier is not None:
+        verifier = str(verifier).strip() or None
+    if require_verifier_before_complete and not goal_mode:
+        raise ValueError(
+            "require_verifier_before_complete requires goal_mode=true"
+        )
+    if require_verifier_before_complete and not verifier:
+        raise ValueError(
+            "verifier is required when require_verifier_before_complete=true"
         )
     if branch_name is not None:
         branch_name = str(branch_name).strip() or None
@@ -2236,8 +2281,9 @@ def create_task(
                         id, title, body, assignee, status, priority,
                         created_by, created_at, workspace_kind, workspace_path,
                         branch_name, tenant, idempotency_key, max_runtime_seconds,
-                        skills, max_retries, goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        skills, max_retries, goal_mode, goal_max_turns,
+                        require_verifier_before_complete, verifier, session_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -2258,6 +2304,8 @@ def create_task(
                         int(max_retries) if max_retries is not None else None,
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
+                        1 if require_verifier_before_complete else 0,
+                        verifier,
                         session_id,
                     ),
                 )
@@ -2278,6 +2326,10 @@ def create_task(
                         "branch_name": branch_name,
                         "skills": list(skills_list) if skills_list else None,
                         "goal_mode": bool(goal_mode) or None,
+                        "require_verifier_before_complete": (
+                            bool(require_verifier_before_complete) or None
+                        ),
+                        "verifier": verifier,
                     },
                 )
             return task_id
@@ -3568,6 +3620,8 @@ def complete_task(
     metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None,
     expected_run_id: Optional[int] = None,
+    verified_by: Optional[str] = None,
+    verification_attempt_event_id: Optional[int] = None,
 ) -> bool:
     """Transition ``running|ready -> done`` and record ``result``.
 
@@ -3703,6 +3757,22 @@ def complete_task(
                 ]
                 if cleaned_artifacts:
                     completed_payload["artifacts"] = cleaned_artifacts
+        if verified_by:
+            _append_event(
+                conn,
+                task_id,
+                "verification_passed",
+                {
+                    "verifier": str(verified_by),
+                    "attempt_event_id": (
+                        int(verification_attempt_event_id)
+                        if verification_attempt_event_id is not None
+                        else None
+                    ),
+                    "summary": ev_summary or None,
+                },
+                run_id=run_id,
+            )
         _append_event(
             conn, task_id, "completed",
             completed_payload,
@@ -3739,6 +3809,288 @@ def complete_task(
     # Clean up the scratch workspace and any stale tmux session for the worker.
     _cleanup_workspace(conn, task_id)
     return True
+
+
+def submit_verification_attempt(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    result: Optional[str] = None,
+    summary: Optional[str] = None,
+    metadata: Optional[dict] = None,
+    created_cards: Optional[Iterable[str]] = None,
+    expected_run_id: Optional[int] = None,
+) -> bool:
+    """Record a worker completion attempt without finalizing the task.
+
+    Reviewed goal-mode workers still call ``kanban_complete`` as their
+    handoff gesture, but that call should not transition the task to done.
+    This helper records the attempted handoff so the verifier can approve or
+    reject it in the goal loop.
+    """
+    if created_cards:
+        verified_cards, phantom_cards = _verify_created_cards(
+            conn, task_id, created_cards
+        )
+        if phantom_cards:
+            with write_txn(conn):
+                _append_event(
+                    conn,
+                    task_id,
+                    "completion_rejected",
+                    {
+                        "reason": "phantom_created_cards",
+                        "phantom": phantom_cards,
+                        "verified_cards": verified_cards,
+                    },
+                    run_id=_current_run_id(conn, task_id),
+                )
+            raise HallucinatedCardsError(phantom_cards, task_id)
+    else:
+        verified_cards = []
+
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, current_run_id FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if not row or row["status"] not in {"running", "ready"}:
+            return False
+        run_id = row["current_run_id"]
+        if expected_run_id is not None and int(expected_run_id) != int(run_id or 0):
+            return False
+        ev_summary = (summary if summary is not None else result) or ""
+        ev_summary = ev_summary.strip().splitlines()[0][:400] if ev_summary else ""
+        payload: dict = {
+            "result": result,
+            "result_len": len(result) if result else 0,
+            "summary": ev_summary or None,
+            "metadata": metadata if isinstance(metadata, dict) else None,
+        }
+        if verified_cards:
+            payload["created_cards"] = verified_cards
+        if isinstance(metadata, dict):
+            artifacts = metadata.get("artifacts")
+            if isinstance(artifacts, (list, tuple)):
+                payload["artifacts"] = [
+                    str(p).strip()
+                    for p in artifacts
+                    if isinstance(p, str) and str(p).strip()
+                ]
+        _append_event(
+            conn,
+            task_id,
+            "verification_requested",
+            payload,
+            run_id=(int(run_id) if run_id is not None else None),
+        )
+    return True
+
+
+def latest_verification_attempt(
+    conn: sqlite3.Connection,
+    task_id: str,
+) -> Optional[Event]:
+    row = conn.execute(
+        "SELECT * FROM task_events "
+        "WHERE task_id = ? AND kind = 'verification_requested' "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    payload = json.loads(row["payload"]) if row["payload"] else None
+    return Event(
+        id=int(row["id"]),
+        task_id=row["task_id"],
+        kind=row["kind"],
+        payload=payload,
+        created_at=int(row["created_at"]),
+        run_id=(int(row["run_id"]) if row["run_id"] is not None else None),
+    )
+
+
+def latest_verification_attempt_for_run(
+    conn: sqlite3.Connection,
+    task_id: str,
+    run_id: int,
+) -> Optional[Event]:
+    row = conn.execute(
+        "SELECT * FROM task_events "
+        "WHERE task_id = ? AND kind = 'verification_requested' "
+        "AND run_id = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id, int(run_id)),
+    ).fetchone()
+    if row is None:
+        return None
+    payload = json.loads(row["payload"]) if row["payload"] else None
+    return Event(
+        id=int(row["id"]),
+        task_id=row["task_id"],
+        kind=row["kind"],
+        payload=payload,
+        created_at=int(row["created_at"]),
+        run_id=(int(row["run_id"]) if row["run_id"] is not None else None),
+    )
+
+
+def record_verification_failed(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    verifier: str,
+    reason: str,
+    attempt_event_id: Optional[int] = None,
+    run_id: Optional[int] = None,
+) -> None:
+    with write_txn(conn):
+        _append_event(
+            conn,
+            task_id,
+            "verification_failed",
+            {
+                "verifier": str(verifier),
+                "attempt_event_id": (
+                    int(attempt_event_id) if attempt_event_id is not None else None
+                ),
+                "reason": str(reason),
+            },
+            run_id=(int(run_id) if run_id is not None else None),
+        )
+
+
+def complete_task_verified(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    verified_by: str,
+    result: Optional[str] = None,
+    summary: Optional[str] = None,
+    metadata: Optional[dict] = None,
+    created_cards: Optional[Iterable[str]] = None,
+    expected_run_id: Optional[int] = None,
+    verification_attempt_event_id: Optional[int] = None,
+) -> bool:
+    """Complete a reviewed task after verifier approval."""
+    return complete_task(
+        conn,
+        task_id,
+        result=result,
+        summary=summary,
+        metadata=metadata,
+        created_cards=created_cards,
+        expected_run_id=expected_run_id,
+        verified_by=verified_by,
+        verification_attempt_event_id=verification_attempt_event_id,
+    )
+
+
+def _verification_attempt_text(attempt: Event) -> str:
+    payload = attempt.payload if isinstance(attempt.payload, dict) else {}
+    parts: list[str] = []
+    summary = payload.get("summary")
+    if summary:
+        parts.append(str(summary))
+    result = payload.get("result")
+    if result:
+        parts.append(str(result))
+    metadata = payload.get("metadata")
+    if metadata:
+        try:
+            parts.append(json.dumps(metadata, ensure_ascii=False, sort_keys=True))
+        except Exception:
+            parts.append(str(metadata))
+    return "\n\n".join(parts).strip()
+
+
+def resolve_pending_verification_attempt(
+    conn: sqlite3.Connection,
+    task_id: str,
+    run_id: int,
+) -> Optional[str]:
+    """Judge and settle a reviewed goal-mode verification attempt.
+
+    Dispatcher crash detection calls this when a reviewed worker exits
+    cleanly after submitting ``verification_requested``. In that mode the
+    clean exit is a legitimate verifier handoff, not a lifecycle protocol
+    violation.
+
+    Returns ``"passed"`` or ``"failed"`` when an attempt was found and
+    settled, or ``None`` when there is no current-run attempt to handle.
+    """
+    task = get_task(conn, task_id)
+    if task is None:
+        return None
+    if not (task.goal_mode and task.require_verifier_before_complete):
+        return None
+    attempt = latest_verification_attempt_for_run(conn, task_id, int(run_id))
+    if attempt is None:
+        return None
+
+    goal_parts = [task.title or ""]
+    if task.body:
+        goal_parts.append(task.body)
+    goal_text = "\n\n".join(p for p in goal_parts if p).strip()
+    attempt_text = _verification_attempt_text(attempt)
+    if not goal_text or not attempt_text:
+        verdict = "continue"
+        reason = "missing goal text or verification attempt text"
+    else:
+        from hermes_cli.goals import judge_goal
+
+        verdict, reason, _parse_failed = judge_goal(goal_text, attempt_text)
+
+    payload = attempt.payload if isinstance(attempt.payload, dict) else {}
+    metadata = payload.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = None
+    verifier = task.verifier or "verifier"
+
+    if verdict == "done":
+        ok = complete_task_verified(
+            conn,
+            task_id,
+            verified_by=verifier,
+            result=payload.get("result"),
+            summary=payload.get("summary") or reason,
+            metadata=metadata,
+            created_cards=payload.get("created_cards"),
+            expected_run_id=int(run_id),
+            verification_attempt_event_id=attempt.id,
+        )
+        return "passed" if ok else None
+
+    record_verification_failed(
+        conn,
+        task_id,
+        verifier=verifier,
+        reason=reason,
+        attempt_event_id=attempt.id,
+        run_id=int(run_id),
+    )
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+            "claim_expires = NULL, worker_pid = NULL, "
+            "last_heartbeat_at = NULL "
+            "WHERE id = ? AND status = 'running' AND current_run_id = ?",
+            (task_id, int(run_id)),
+        )
+        if cur.rowcount == 1:
+            _end_run(
+                conn,
+                task_id,
+                outcome="verification_failed",
+                status="verification_failed",
+                summary=payload.get("summary") or None,
+                error=reason,
+                metadata={
+                    "verifier": verifier,
+                    "attempt_event_id": attempt.id,
+                },
+            )
+    return "failed"
 
 
 # ---------------------------------------------------------------------------
@@ -5467,6 +5819,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     """
     crashed: list[str] = []
     rate_limited: list[str] = []
+    verification_handovers: list[tuple[str, int]] = []
     # Per-crash details collected inside the main txn, used after it
     # closes to run ``_record_task_failure`` (which needs its own
     # write_txn so can't nest). ``protocol_violation`` flags the
@@ -5476,7 +5829,8 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # (task_id, pid, claimer, protocol_violation, error_text)
     with write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, claim_lock, started_at FROM tasks "
+            "SELECT id, worker_pid, claim_lock, started_at, current_run_id, "
+            "goal_mode, require_verifier_before_complete FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
@@ -5500,6 +5854,19 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
             kind, code = _classify_worker_exit(pid)
             rate_limited_exit = False
             if kind == "clean_exit":
+                if (
+                    row["goal_mode"]
+                    and row["require_verifier_before_complete"]
+                    and row["current_run_id"]
+                    and latest_verification_attempt_for_run(
+                        conn, row["id"], int(row["current_run_id"])
+                    )
+                    is not None
+                ):
+                    verification_handovers.append(
+                        (row["id"], int(row["current_run_id"]))
+                    )
+                    continue
                 # Worker subprocess returned 0 but its task is still
                 # ``running`` in the DB — it exited without calling
                 # ``kanban_complete`` / ``kanban_block``. Retrying won't
@@ -5622,6 +5989,15 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
             )
             if tripped:
                 auto_blocked.append(tid)
+    for tid, run_id in verification_handovers:
+        try:
+            resolve_pending_verification_attempt(conn, tid, run_id)
+        except Exception:
+            _log.exception(
+                "kanban reviewed verification settlement failed for %s run %s",
+                tid,
+                run_id,
+            )
     # Stash auto-blocked ids on the function for the dispatch loop to pick up.
     # Keeps the public return type (``list[str]``) stable for direct callers
     # and tests that destructure the result; ``dispatch_once`` reads this

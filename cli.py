@@ -13421,6 +13421,61 @@ def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
             except Exception:
                 pass
 
+    def _latest_verification_attempt():
+        c = _kb.connect()
+        try:
+            return _kb.latest_verification_attempt(c, task_id)
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def _approve_verification_attempt(attempt, reason: str) -> None:
+        payload = getattr(attempt, "payload", None)
+        if not isinstance(payload, dict):
+            payload = {}
+        metadata = payload.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = None
+        summary = payload.get("summary") or reason
+        c = _kb.connect()
+        try:
+            ok = _kb.complete_task_verified(
+                c,
+                task_id,
+                verified_by=task.verifier or "verifier",
+                result=payload.get("result"),
+                summary=summary,
+                metadata=metadata,
+                created_cards=payload.get("created_cards"),
+                expected_run_id=getattr(attempt, "run_id", None),
+                verification_attempt_event_id=getattr(attempt, "id", None),
+            )
+            if not ok:
+                raise RuntimeError("verified completion returned false")
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def _record_failed_verification(attempt, reason: str) -> None:
+        c = _kb.connect()
+        try:
+            _kb.record_verification_failed(
+                c,
+                task_id,
+                verifier=task.verifier or "verifier",
+                reason=reason,
+                attempt_event_id=getattr(attempt, "id", None),
+            )
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+
     _run_loop(
         task_id=task_id,
         goal_text=goal_text,
@@ -13430,6 +13485,13 @@ def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
         max_turns=max_turns,
         first_response=first_response or "",
         log=lambda m: logger.info("%s", m),
+        require_verifier_before_complete=(
+            task.require_verifier_before_complete
+        ),
+        verifier=task.verifier,
+        latest_attempt_fn=_latest_verification_attempt,
+        approve_fn=_approve_verification_attempt,
+        record_failed_verification_fn=_record_failed_verification,
     )
 
 
@@ -13863,7 +13925,9 @@ def main(
                             try:
                                 _run_kanban_goal_loop_q(cli, response)
                             except Exception as _goal_exc:
-                                logger.debug("kanban goal loop failed: %s", _goal_exc)
+                                logger.exception(
+                                    "kanban goal loop failed: %s", _goal_exc
+                                )
 
                         # Session ID goes to stderr so piped stdout is clean.
                         print(f"\nsession_id: {cli.session_id}", file=sys.stderr)

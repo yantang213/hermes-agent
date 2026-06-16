@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,6 +42,8 @@ def test_goal_mode_defaults_off(kanban_home):
         task = kb.get_task(conn, tid)
     assert task.goal_mode is False
     assert task.goal_max_turns is None
+    assert task.require_verifier_before_complete is False
+    assert task.verifier is None
 
 
 def test_goal_mode_persists(kanban_home):
@@ -55,6 +58,46 @@ def test_goal_mode_persists(kanban_home):
         task = kb.get_task(conn, tid)
     assert task.goal_mode is True
     assert task.goal_max_turns == 7
+
+
+def test_goal_mode_verifier_gate_persists(kanban_home):
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="reviewed task",
+            assignee="worker",
+            goal_mode=True,
+            goal_max_turns=3,
+            require_verifier_before_complete=True,
+            verifier="judge",
+        )
+        task = kb.get_task(conn, tid)
+        events = kb.list_events(conn, tid)
+    assert task.goal_mode is True
+    assert task.require_verifier_before_complete is True
+    assert task.verifier == "judge"
+    assert events[-1].payload["require_verifier_before_complete"] is True
+    assert events[-1].payload["verifier"] == "judge"
+
+
+def test_verifier_gate_requires_goal_mode_and_verifier(kanban_home):
+    with kb.connect() as conn:
+        with pytest.raises(ValueError, match="requires goal_mode=true"):
+            kb.create_task(
+                conn,
+                title="bad",
+                assignee="worker",
+                require_verifier_before_complete=True,
+                verifier="judge",
+            )
+        with pytest.raises(ValueError, match="verifier is required"):
+            kb.create_task(
+                conn,
+                title="bad",
+                assignee="worker",
+                goal_mode=True,
+                require_verifier_before_complete=True,
+            )
 
 
 def test_goal_mode_without_max_turns(kanban_home):
@@ -111,10 +154,14 @@ def test_legacy_db_migrates_goal_columns(tmp_path, monkeypatch):
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
         assert "goal_mode" in cols
         assert "goal_max_turns" in cols
+        assert "require_verifier_before_complete" in cols
+        assert "verifier" in cols
         task = kb.get_task(conn, "legacy1")
     # Existing row keeps the safe default.
     assert task.goal_mode is False
     assert task.goal_max_turns is None
+    assert task.require_verifier_before_complete is False
+    assert task.verifier is None
 
 
 # ---------------------------------------------------------------------------
@@ -298,3 +345,69 @@ def test_loop_stops_if_task_reclaimed(monkeypatch):
         first_response="x",
     )
     assert res["outcome"] == "stopped"
+
+
+def test_loop_reviewed_attempt_passes_by_verifier(monkeypatch):
+    _patch_judge(monkeypatch, ["done"])
+    attempt = SimpleNamespace(
+        id=7,
+        run_id=3,
+        payload={"summary": "finished", "result": "evidence"},
+    )
+    approved = {}
+
+    res = goals.run_kanban_goal_loop(
+        task_id="t7",
+        goal_text="task",
+        run_turn=lambda p: pytest.fail("should not need another turn"),
+        task_status_fn=lambda: "running",
+        block_fn=lambda r: pytest.fail("should not block"),
+        first_response="ready",
+        require_verifier_before_complete=True,
+        verifier="judge",
+        latest_attempt_fn=lambda: attempt,
+        approve_fn=lambda a, reason: approved.update(
+            attempt_id=a.id, reason=reason
+        ),
+        record_failed_verification_fn=lambda a, reason: pytest.fail(
+            "should not reject"
+        ),
+    )
+    assert res["outcome"] == "completed_by_verifier"
+    assert approved == {"attempt_id": 7, "reason": "scripted:done"}
+
+
+def test_loop_reviewed_attempt_rejects_then_continues(monkeypatch):
+    _patch_judge(monkeypatch, ["continue", "done"])
+    attempts = [
+        SimpleNamespace(id=1, run_id=10, payload={"summary": "too thin"}),
+        SimpleNamespace(id=2, run_id=10, payload={"summary": "complete"}),
+    ]
+    turns = []
+    rejected = []
+    approved = {}
+
+    def _latest_attempt():
+        return attempts[min(len(turns), 1)]
+
+    res = goals.run_kanban_goal_loop(
+        task_id="t8",
+        goal_text="task",
+        run_turn=lambda p: turns.append(p) or "reworked",
+        task_status_fn=lambda: "running",
+        block_fn=lambda r: pytest.fail("should not block"),
+        max_turns=5,
+        first_response="attempted",
+        require_verifier_before_complete=True,
+        verifier="judge",
+        latest_attempt_fn=_latest_attempt,
+        approve_fn=lambda a, reason: approved.update(attempt_id=a.id),
+        record_failed_verification_fn=lambda a, reason: rejected.append(
+            (a.id, reason)
+        ),
+    )
+    assert res["outcome"] == "completed_by_verifier"
+    assert rejected == [(1, "scripted:continue")]
+    assert approved == {"attempt_id": 2}
+    assert len(turns) == 1
+    assert "Verifier judge rejected attempt 1" in turns[0]

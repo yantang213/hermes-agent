@@ -338,6 +338,56 @@ def test_complete_happy_path(worker_env):
         conn.close()
 
 
+def test_reviewed_goal_complete_submits_verification_attempt(
+    monkeypatch, worker_env
+):
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn,
+            title="reviewed worker-test",
+            assignee="test-worker",
+            goal_mode=True,
+            require_verifier_before_complete=True,
+            verifier="judge",
+        )
+        claimed = kb.claim_task(conn, tid)
+    finally:
+        conn.close()
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(claimed.current_run_id))
+
+    out = kt._handle_complete({
+        "summary": "ready for external review",
+        "metadata": {"files": 1},
+    })
+    d = json.loads(out)
+    assert d["ok"] is True
+    assert d["task_id"] == tid
+    assert d["submitted_for_verification"] is True
+    assert d["verifier"] == "judge"
+
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, tid)
+        assert task.status == "running"
+        run = kb.latest_run(conn, tid)
+        assert run.outcome is None
+        events = kb.list_events(conn, tid)
+    finally:
+        conn.close()
+
+    assert [e.kind for e in events].count("verification_requested") == 1
+    assert "completed" not in [e.kind for e in events]
+    attempt = [e for e in events if e.kind == "verification_requested"][0]
+    assert attempt.payload["summary"] == "ready for external review"
+    assert attempt.payload["metadata"] == {"files": 1}
+
+
 def test_complete_metadata_round_trips_through_show(worker_env):
     """Structured completion metadata should be visible to downstream agents."""
     from tools import kanban_tools as kt
