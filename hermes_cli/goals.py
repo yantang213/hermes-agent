@@ -775,6 +775,35 @@ KANBAN_GOAL_FINALIZE_TEMPLATE = (
     "kanban_block with the reason instead."
 )
 
+KANBAN_VERIFIER_SUBMIT_TEMPLATE = (
+    "[Verifier gate: the work looks ready for review]\n"
+    "Reason: {reason}\n\n"
+    "Submit your completion attempt now by calling kanban_complete with a "
+    "short summary of what you did. This task requires verifier approval, "
+    "so kanban_complete will submit the attempt for verification instead of "
+    "finalizing the task."
+)
+
+
+def _verification_attempt_text(attempt: Any) -> str:
+    payload = getattr(attempt, "payload", None)
+    if not isinstance(payload, dict):
+        return ""
+    parts: list[str] = []
+    summary = payload.get("summary")
+    if summary:
+        parts.append(str(summary))
+    result = payload.get("result")
+    if result:
+        parts.append(str(result))
+    metadata = payload.get("metadata")
+    if metadata:
+        try:
+            parts.append(json.dumps(metadata, ensure_ascii=False, sort_keys=True))
+        except Exception:
+            parts.append(str(metadata))
+    return "\n\n".join(parts).strip()
+
 
 def run_kanban_goal_loop(
     *,
@@ -786,6 +815,11 @@ def run_kanban_goal_loop(
     max_turns: int = DEFAULT_MAX_TURNS,
     first_response: str = "",
     log=None,
+    require_verifier_before_complete: bool = False,
+    verifier: Optional[str] = None,
+    latest_attempt_fn=None,
+    approve_fn=None,
+    record_failed_verification_fn=None,
 ) -> Dict[str, Any]:
     """Drive a kanban worker through a Ralph-style goal loop.
 
@@ -830,6 +864,7 @@ def run_kanban_goal_loop(
     # The first turn already consumed one unit of budget.
     turns_used = 1
     nudged_to_finalize = False
+    reviewed_attempt_ids: set[int] = set()
 
     while True:
         # Did the worker terminate the task itself this turn?
@@ -840,6 +875,16 @@ def run_kanban_goal_loop(
             return {"outcome": "stopped", "turns_used": turns_used, "reason": "status check failed"}
 
         if status == "done":
+            if require_verifier_before_complete:
+                _log(
+                    f"kanban goal loop: reviewed task {task_id} completed "
+                    f"after {turns_used} turn(s)"
+                )
+                return {
+                    "outcome": "completed_by_verifier",
+                    "turns_used": turns_used,
+                    "reason": "verifier completed the task",
+                }
             _log(f"kanban goal loop: task {task_id} completed by worker after {turns_used} turn(s)")
             return {"outcome": "completed_by_worker", "turns_used": turns_used, "reason": "worker completed the task"}
         if status == "blocked":
@@ -850,27 +895,125 @@ def run_kanban_goal_loop(
             _log(f"kanban goal loop: task {task_id} status={status!r}; stopping")
             return {"outcome": "stopped", "turns_used": turns_used, "reason": f"status={status}"}
 
-        # Still open — judge whether the latest response satisfies the card.
-        verdict, reason, _parse_failed = judge_goal(goal_text, last_response)
-        _log(f"kanban goal loop: turn {turns_used}/{max_turns} verdict={verdict} reason={_truncate(reason, 120)}")
-
-        if verdict == "done":
-            if nudged_to_finalize:
-                # Already asked once to call kanban_complete and it still
-                # didn't — block for review rather than spin.
-                _log(f"kanban goal loop: task {task_id} judged done but worker won't finalize; blocking")
+        if require_verifier_before_complete:
+            attempt = None
+            if latest_attempt_fn is not None:
                 try:
-                    block_fn(
-                        f"Goal-mode worker's output looked complete but it never "
-                        f"called kanban_complete after a finalize nudge ({reason})."
-                    )
+                    attempt = latest_attempt_fn()
                 except Exception as exc:
-                    _log(f"kanban goal loop: block_fn failed ({exc})")
-                return {"outcome": "blocked_budget", "turns_used": turns_used, "reason": "judged done, never finalized"}
-            prompt = KANBAN_GOAL_FINALIZE_TEMPLATE.format(reason=_truncate(reason, 400))
-            nudged_to_finalize = True
+                    _log(
+                        "kanban goal loop: latest verification attempt check "
+                        f"failed ({exc}); stopping"
+                    )
+                    return {
+                        "outcome": "stopped",
+                        "turns_used": turns_used,
+                        "reason": "verification attempt check failed",
+                    }
+            attempt_id = getattr(attempt, "id", None) if attempt is not None else None
+            if attempt is not None and attempt_id not in reviewed_attempt_ids:
+                reviewed_attempt_ids.add(int(attempt_id))
+                attempt_text = _verification_attempt_text(attempt) or last_response
+                verdict, reason, _parse_failed = judge_goal(goal_text, attempt_text)
+                _log(
+                    f"kanban goal loop: verifier={verifier or 'verifier'} "
+                    f"attempt={attempt_id} verdict={verdict} "
+                    f"reason={_truncate(reason, 120)}"
+                )
+                if verdict == "done":
+                    if approve_fn is None:
+                        _log("kanban goal loop: approve_fn missing; stopping")
+                        return {
+                            "outcome": "stopped",
+                            "turns_used": turns_used,
+                            "reason": "approve_fn missing",
+                        }
+                    try:
+                        approve_fn(attempt, reason)
+                    except Exception as exc:
+                        _log(f"kanban goal loop: approve_fn failed ({exc})")
+                        return {
+                            "outcome": "stopped",
+                            "turns_used": turns_used,
+                            "reason": "approve_fn failed",
+                        }
+                    return {
+                        "outcome": "completed_by_verifier",
+                        "turns_used": turns_used,
+                        "reason": reason,
+                    }
+                if record_failed_verification_fn is not None:
+                    try:
+                        record_failed_verification_fn(attempt, reason)
+                    except Exception as exc:
+                        _log(
+                            "kanban goal loop: record_failed_verification_fn "
+                            f"failed ({exc})"
+                        )
+                prompt = KANBAN_GOAL_CONTINUATION_TEMPLATE.format(
+                    reason=_truncate(
+                        f"Verifier {verifier or 'verifier'} rejected "
+                        f"attempt {attempt_id}: {reason}",
+                        400,
+                    )
+                )
+            else:
+                verdict, reason, _parse_failed = judge_goal(goal_text, last_response)
+                _log(
+                    f"kanban goal loop: turn {turns_used}/{max_turns} "
+                    f"verifier-gate precheck verdict={verdict} "
+                    f"reason={_truncate(reason, 120)}"
+                )
+
+                if verdict == "done":
+                    if nudged_to_finalize:
+                        _log(
+                            f"kanban goal loop: task {task_id} judged done "
+                            "but worker did not submit verification; blocking"
+                        )
+                        try:
+                            block_fn(
+                                "Goal-mode worker's output looked complete "
+                                "but it never submitted a verification "
+                                f"attempt via kanban_complete ({reason})."
+                            )
+                        except Exception as exc:
+                            _log(f"kanban goal loop: block_fn failed ({exc})")
+                        return {
+                            "outcome": "blocked_budget",
+                            "turns_used": turns_used,
+                            "reason": "judged done, never submitted verification",
+                        }
+                    prompt = KANBAN_VERIFIER_SUBMIT_TEMPLATE.format(
+                        reason=_truncate(reason, 400)
+                    )
+                    nudged_to_finalize = True
+                else:
+                    prompt = KANBAN_GOAL_CONTINUATION_TEMPLATE.format(
+                        reason=_truncate(reason, 400)
+                    )
         else:
-            prompt = KANBAN_GOAL_CONTINUATION_TEMPLATE.format(reason=_truncate(reason, 400))
+            # Still open — judge whether the latest response satisfies the card.
+            verdict, reason, _parse_failed = judge_goal(goal_text, last_response)
+            _log(f"kanban goal loop: turn {turns_used}/{max_turns} verdict={verdict} reason={_truncate(reason, 120)}")
+
+            if verdict == "done":
+                if nudged_to_finalize:
+                    # Already asked once to call kanban_complete and it still
+                    # didn't — block for review rather than spin.
+                    _log(f"kanban goal loop: task {task_id} judged done but worker won't finalize; blocking")
+                    try:
+                        block_fn(
+                            f"Goal-mode worker's output looked complete but it never "
+                            f"called kanban_complete after a finalize nudge ({reason})."
+                        )
+                    except Exception as exc:
+                        _log(f"kanban goal loop: block_fn failed ({exc})")
+                    return {"outcome": "blocked_budget", "turns_used": turns_used, "reason": "judged done, never finalized"}
+                prompt = KANBAN_GOAL_FINALIZE_TEMPLATE.format(reason=_truncate(reason, 400))
+                nudged_to_finalize = True
+            else:
+                prompt = KANBAN_GOAL_CONTINUATION_TEMPLATE.format(reason=_truncate(reason, 400))
 
         # Budget check BEFORE spending another turn.
         if turns_used >= max_turns:

@@ -769,6 +769,117 @@ def test_rate_limit_exit_requeues_without_counting_failure(
         assert "crashed" not in outcomes
 
 
+def test_reviewed_clean_exit_with_attempt_completes_after_verifier_pass(
+    kanban_home, monkeypatch,
+):
+    import hermes_cli.kanban_db as _kb
+    import hermes_cli.goals as _goals
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(
+        _goals,
+        "judge_goal",
+        lambda goal, response, subgoals=None: ("done", "meets criteria", False),
+    )
+
+    with kb.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(
+            conn,
+            title="reviewed",
+            body="must include evidence",
+            assignee="worker",
+            goal_mode=True,
+            require_verifier_before_complete=True,
+            verifier="judge",
+        )
+        claimed = kb.claim_task(conn, tid, claimer=f"{host}:reviewed")
+        run_id = int(claimed.current_run_id)
+        fake_pid = 71001
+        kb._set_worker_pid(conn, tid, fake_pid)
+        assert kb.submit_verification_attempt(
+            conn,
+            tid,
+            summary="evidence included",
+            metadata={"sections": ["Context", "Risk", "Next Action"]},
+            expected_run_id=run_id,
+        )
+        _kb._record_worker_exit(fake_pid, _exited_status(0))
+
+        crashed = kb.detect_crashed_workers(conn)
+
+        assert tid not in crashed
+        task = kb.get_task(conn, tid)
+        assert task.status == "done"
+        assert task.consecutive_failures == 0
+        events = kb.list_events(conn, tid)
+        kinds = [e.kind for e in events]
+        assert "protocol_violation" not in kinds
+        assert kinds.index("verification_requested") < kinds.index(
+            "verification_passed"
+        )
+        assert kinds.index("verification_passed") < kinds.index("completed")
+        run = kb.latest_run(conn, tid)
+        assert run.outcome == "completed"
+
+
+def test_reviewed_clean_exit_with_attempt_requeues_after_verifier_fail(
+    kanban_home, monkeypatch,
+):
+    import hermes_cli.kanban_db as _kb
+    import hermes_cli.goals as _goals
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(
+        _goals,
+        "judge_goal",
+        lambda goal, response, subgoals=None: (
+            "continue",
+            "missing required section",
+            False,
+        ),
+    )
+
+    with kb.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(
+            conn,
+            title="reviewed",
+            body="must include Context, Risk, and Next Action",
+            assignee="worker",
+            goal_mode=True,
+            require_verifier_before_complete=True,
+            verifier="judge",
+        )
+        claimed = kb.claim_task(conn, tid, claimer=f"{host}:reviewed")
+        run_id = int(claimed.current_run_id)
+        fake_pid = 71002
+        kb._set_worker_pid(conn, tid, fake_pid)
+        assert kb.submit_verification_attempt(
+            conn,
+            tid,
+            summary="draft missing a section",
+            expected_run_id=run_id,
+        )
+        _kb._record_worker_exit(fake_pid, _exited_status(0))
+
+        crashed = kb.detect_crashed_workers(conn)
+
+        assert tid not in crashed
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.consecutive_failures == 0
+        events = kb.list_events(conn, tid)
+        kinds = [e.kind for e in events]
+        assert "protocol_violation" not in kinds
+        assert "verification_failed" in kinds
+        run = kb.latest_run(conn, tid)
+        assert run.outcome == "verification_failed"
+        assert "missing required section" in (run.error or "")
+
+
 def test_real_crash_still_counts_and_trips_breaker(kanban_home, monkeypatch):
     """Sanity: a genuine non-zero crash (not the sentinel) still increments
     the failure counter and trips the breaker — the rate-limit carve-out is

@@ -345,6 +345,12 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
         "completed_at": task.completed_at,
         "current_run_id": task.current_run_id,
         "model_override": task.model_override,
+        "goal_mode": task.goal_mode,
+        "goal_max_turns": task.goal_max_turns,
+        "require_verifier_before_complete": (
+            task.require_verifier_before_complete
+        ),
+        "verifier": task.verifier,
         "parents": parents,
         "children": children,
         "parent_count": len(parents),
@@ -390,6 +396,12 @@ def _handle_show(args: dict, **kw) -> str:
                     "result": t.result,
                     "current_run_id": t.current_run_id,
                     "model_override": t.model_override,
+                    "goal_mode": t.goal_mode,
+                    "goal_max_turns": t.goal_max_turns,
+                    "require_verifier_before_complete": (
+                        t.require_verifier_before_complete
+                    ),
+                    "verifier": t.verifier,
                 }
 
             def _run_dict(r):
@@ -569,16 +581,44 @@ def _handle_complete(args: dict, **kw) -> str:
             f"metadata must be an object/dict, got {type(metadata).__name__}"
         )
     metadata = _stamp_worker_session_metadata(tid, metadata)
+    worker_run_id = _worker_run_id(tid)
     board = args.get("board")
     try:
         kb, conn = _connect(board=board)
         try:
             try:
+                task = kb.get_task(conn, tid)
+                if (
+                    task is not None
+                    and task.goal_mode
+                    and task.require_verifier_before_complete
+                    and os.environ.get("HERMES_KANBAN_TASK") == tid
+                ):
+                    ok = kb.submit_verification_attempt(
+                        conn,
+                        tid,
+                        result=result,
+                        summary=summary,
+                        metadata=metadata,
+                        created_cards=created_cards,
+                        expected_run_id=worker_run_id,
+                    )
+                    if not ok:
+                        return tool_error(
+                            f"could not submit verification attempt for {tid} "
+                            f"(unknown id, stale run, or already terminal)"
+                        )
+                    return _ok(
+                        task_id=tid,
+                        run_id=worker_run_id,
+                        submitted_for_verification=True,
+                        verifier=task.verifier,
+                    )
                 ok = kb.complete_task(
                     conn, tid,
                     result=result, summary=summary, metadata=metadata,
                     created_cards=created_cards,
-                    expected_run_id=_worker_run_id(tid),
+                    expected_run_id=worker_run_id,
                 )
             except kb.HallucinatedCardsError as hall_err:
                 # Structured rejection — surface the phantom ids so the
@@ -793,6 +833,12 @@ def _create_task(args: dict) -> dict[str, Any]:
     if goal_bool_error:
         raise ValueError(goal_bool_error)
     goal_max_turns = args.get("goal_max_turns")
+    require_verifier_before_complete, verifier_bool_error = _parse_bool_arg(
+        args, "require_verifier_before_complete"
+    )
+    if verifier_bool_error:
+        raise ValueError(verifier_bool_error)
+    verifier = args.get("verifier")
     if isinstance(parents, str):
         parents = [parents]
     if not isinstance(parents, (list, tuple)):
@@ -832,6 +878,12 @@ def _create_task(args: dict) -> dict[str, Any]:
                 goal_mode=goal_mode,
                 goal_max_turns=(
                     int(goal_max_turns) if goal_max_turns is not None else None
+                ),
+                require_verifier_before_complete=(
+                    require_verifier_before_complete
+                ),
+                verifier=(
+                    str(verifier).strip() if verifier is not None else None
                 ),
                 initial_status=str(initial_status),
                 created_by=_current_profile_name(),
@@ -1395,6 +1447,23 @@ KANBAN_CREATE_SCHEMA = {
                     "continuation turns the worker may take before the task "
                     "is blocked for review. Ignored unless goal_mode is "
                     "true. Defaults to the goal-engine default (20)."
+                ),
+            },
+            "require_verifier_before_complete": {
+                "type": "boolean",
+                "description": (
+                    "Requires goal_mode=true. When true, the worker's "
+                    "kanban_complete call submits a verification attempt "
+                    "instead of marking the task done. The configured "
+                    "verifier must approve before the task is completed."
+                ),
+            },
+            "verifier": {
+                "type": "string",
+                "description": (
+                    "Verifier profile or verifier identifier that must "
+                    "approve the task before completion. Required when "
+                    "require_verifier_before_complete=true."
                 ),
             },
             "board": _board_schema_prop(),
