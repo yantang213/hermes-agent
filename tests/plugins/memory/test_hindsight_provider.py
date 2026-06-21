@@ -1283,6 +1283,7 @@ class TestConfigSchema:
         expected_keys = {
             "mode", "api_url", "api_key", "llm_provider", "llm_api_key",
             "llm_model", "bank_id", "bank_id_template", "bank_mission", "bank_retain_mission",
+            "identity_aliases_file", "identity_aliases", "unknown_identity_policy",
             "recall_budget", "memory_mode", "recall_prefetch_method",
             "retain_tags", "retain_source",
             "retain_user_prefix", "retain_assistant_prefix",
@@ -1335,6 +1336,14 @@ class TestBankIdTemplate:
             user="", session="",
         )
         assert result == "myorg-coder-cli"
+
+    def test_resolve_with_identity(self):
+        result = _resolve_bank_id_template(
+            "membank-{identity}", fallback="hermes",
+            profile="", workspace="", platform="telegram",
+            user="123", identity="tom", session="",
+        )
+        assert result == "membank-tom"
 
     def test_resolve_collapses_empty_placeholders(self):
         # When user is empty, "hermes-{user}" becomes "hermes-" -> trimmed to "hermes"
@@ -1398,6 +1407,160 @@ class TestBankIdTemplate:
         )
         assert p._bank_id == "hermes-coder"
         assert p._bank_id_template == "hermes-{profile}"
+
+    def test_provider_resolves_identity_from_shared_root_file(self, tmp_path, monkeypatch):
+        root = tmp_path / "root"
+        profile = root / "profiles" / "health-agent"
+        config = {
+            "mode": "cloud",
+            "apiKey": "k",
+            "api_url": "http://x",
+            "bank_id": "fallback-bank",
+            "bank_id_template": "membank-{identity}",
+        }
+        config_path = profile / "hindsight" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config))
+        identity_path = root / "identity_aliases.json"
+        identity_path.write_text(json.dumps({
+            "version": 1,
+            "aliases": {"telegram:123": "tom"},
+            "identities": {"tom": {"display_name": "Tom"}},
+        }))
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: profile)
+        monkeypatch.setattr("plugins.memory.hindsight.get_default_hermes_root", lambda: root)
+
+        p = HindsightMemoryProvider()
+        p.initialize(
+            session_id="s1",
+            hermes_home=str(profile),
+            platform="telegram",
+            user_id="123",
+            agent_identity="health-agent",
+        )
+
+        assert p._canonical_identity == "tom"
+        assert p._bank_id == "membank-tom"
+        assert not p._identity_disabled
+
+    def test_inline_identity_aliases_override_shared_file(self, tmp_path, monkeypatch):
+        root = tmp_path / "root"
+        profile = root / "profiles" / "health-agent"
+        config = {
+            "mode": "cloud",
+            "apiKey": "k",
+            "api_url": "http://x",
+            "bank_id_template": "membank-{identity}",
+            "identity_aliases": {"telegram:123": "tom"},
+        }
+        config_path = profile / "hindsight" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config))
+        identity_path = root / "identity_aliases.json"
+        identity_path.write_text(json.dumps({
+            "version": 1,
+            "aliases": {"telegram:123": "alice"},
+        }))
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: profile)
+        monkeypatch.setattr("plugins.memory.hindsight.get_default_hermes_root", lambda: root)
+
+        p = HindsightMemoryProvider()
+        p.initialize(session_id="s1", hermes_home=str(profile), platform="telegram", user_id="123")
+
+        assert p._canonical_identity == "tom"
+        assert p._bank_id == "membank-tom"
+
+    def test_unknown_identity_strict_disables_hindsight_for_session(self, tmp_path, monkeypatch):
+        root = tmp_path / "root"
+        profile = root / "profiles" / "health-agent"
+        config = {
+            "mode": "cloud",
+            "apiKey": "k",
+            "api_url": "http://x",
+            "bank_id_template": "membank-{identity}",
+            "unknown_identity_policy": "strict",
+        }
+        config_path = profile / "hindsight" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config))
+        (root / "identity_aliases.json").write_text(json.dumps({
+            "version": 1,
+            "aliases": {"telegram:other": "tom"},
+        }))
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: profile)
+        monkeypatch.setattr("plugins.memory.hindsight.get_default_hermes_root", lambda: root)
+
+        p = HindsightMemoryProvider()
+        p.initialize(session_id="s1", hermes_home=str(profile), platform="telegram", user_id="123")
+
+        assert p._identity_disabled
+        assert not p._auto_recall
+        assert not p._auto_retain
+        assert p.get_tool_schemas() == []
+        assert p.prefetch("hello") == ""
+        assert "not mapped" in p.handle_tool_call("hindsight_recall", {"query": "hello"})
+
+    def test_identity_template_without_any_aliases_is_config_error(self, tmp_path, monkeypatch):
+        profile = tmp_path / "profile"
+        config = {
+            "mode": "cloud",
+            "apiKey": "k",
+            "api_url": "http://x",
+            "bank_id_template": "membank-{identity}",
+        }
+        config_path = profile / "hindsight" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config))
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: profile)
+        monkeypatch.setattr("plugins.memory.hindsight.get_default_hermes_root", lambda: tmp_path)
+
+        p = HindsightMemoryProvider()
+        with pytest.raises(ValueError, match="no identity aliases"):
+            p.initialize(session_id="s1", hermes_home=str(profile), platform="telegram", user_id="123")
+
+    def test_invalid_identity_slug_fails_closed(self, tmp_path, monkeypatch):
+        root = tmp_path / "root"
+        profile = root / "profiles" / "health-agent"
+        config = {
+            "mode": "cloud",
+            "apiKey": "k",
+            "api_url": "http://x",
+            "bank_id_template": "membank-{identity}",
+        }
+        config_path = profile / "hindsight" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config))
+        (root / "identity_aliases.json").write_text(json.dumps({
+            "version": 1,
+            "aliases": {"telegram:123": "Tom T"},
+        }))
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: profile)
+        monkeypatch.setattr("plugins.memory.hindsight.get_default_hermes_root", lambda: root)
+
+        p = HindsightMemoryProvider()
+        with pytest.raises(ValueError, match="Invalid Hindsight identity slug"):
+            p.initialize(session_id="s1", hermes_home=str(profile), platform="telegram", user_id="123")
+
+    def test_metadata_includes_canonical_identity(self, tmp_path, monkeypatch):
+        root = tmp_path / "root"
+        profile = root / "profiles" / "health-agent"
+        config = {
+            "mode": "cloud",
+            "apiKey": "k",
+            "api_url": "http://x",
+            "bank_id_template": "membank-{identity}",
+            "identity_aliases": {"telegram:123": "tom"},
+        }
+        config_path = profile / "hindsight" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config))
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: profile)
+        monkeypatch.setattr("plugins.memory.hindsight.get_default_hermes_root", lambda: root)
+
+        p = HindsightMemoryProvider()
+        p.initialize(session_id="s1", hermes_home=str(profile), platform="telegram", user_id="123")
+
+        assert p._build_metadata(message_count=1, turn_index=1)["canonical_identity"] == "tom"
 
     def test_provider_without_template_uses_static_bank_id(self, tmp_path, monkeypatch):
         config = {

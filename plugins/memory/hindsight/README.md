@@ -60,9 +60,32 @@ Config file: `~/.hermes/hindsight/config.json`
 | Key | Default | Description |
 |-----|---------|-------------|
 | `bank_id` | `hermes` | Memory bank name (static fallback used when `bank_id_template` is unset or resolves empty) |
-| `bank_id_template` | — | Optional template to derive the bank name dynamically. Placeholders: `{profile}`, `{workspace}`, `{platform}`, `{user}`, `{session}`. Example: `hermes-{profile}` isolates memory per active Hermes profile. Empty placeholders collapse cleanly (e.g. `hermes-{user}` with no user becomes `hermes`). |
+| `bank_id_template` | — | Optional template to derive the bank name dynamically. Placeholders: `{profile}`, `{workspace}`, `{platform}`, `{user}`, `{identity}`, `{session}`. Example: `membank-{identity}` shares memory by canonical real-user identity. Empty placeholders collapse cleanly (e.g. `hermes-{user}` with no user becomes `hermes`). |
+| `identity_aliases_file` | — | Shared identity map file for `{identity}`. Relative paths resolve under the Hermes root; when `{identity}` is used and this is unset, Hermes tries `<root>/identity_aliases.json`. |
+| `identity_aliases` | `{}` | Inline `platform:user_id` to identity slug aliases. These merge over the shared file and win on key collision. |
+| `unknown_identity_policy` | `strict` | Behavior when `{identity}` is used but no alias matches. First version supports `strict`: no recall, no retain, and no Hindsight tools for that session. |
 | `bank_mission` | — | Reflect mission (identity/framing for reflect reasoning). Applied via Banks API. |
 | `bank_retain_mission` | — | Retain mission (steers what gets extracted). Applied via Banks API. |
+
+Identity map example (`<Hermes root>/identity_aliases.json`, mode `0600`):
+
+```json
+{
+  "version": 1,
+  "aliases": {
+    "weixin:o9cq801KD9r19xBgDpNUbXwNA7ao@im.wechat": "tom",
+    "telegram:123456789": "tom"
+  },
+  "identities": {
+    "tom": {
+      "display_name": "Tom"
+    }
+  }
+}
+```
+
+Identity slugs must match `^[a-z0-9][a-z0-9_-]{0,63}$`. Invalid identity
+configuration fails closed so memory is not routed to an unexpected bank.
 
 ### Recall
 

@@ -35,13 +35,14 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 from agent.memory_provider import MemoryProvider
-from hermes_constants import get_hermes_home
+from hermes_constants import get_default_hermes_root, get_hermes_home
 from tools.registry import tool_error
 from hermes_cli.config import cfg_get
 
@@ -59,6 +60,8 @@ _DEFAULT_IDLE_TIMEOUT = 300  # seconds — Hindsight embedded daemon default
 # unique document_id fallback for older APIs.
 _MIN_VERSION_FOR_UPDATE_MODE_APPEND = "0.5.0"
 _VALID_BUDGETS = {"low", "mid", "high"}
+_VALID_UNKNOWN_IDENTITY_POLICIES = {"strict"}
+_IDENTITY_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _PROVIDER_DEFAULT_MODELS = {
     "openai": "gpt-4o-mini",
     "anthropic": "claude-haiku-4-5",
@@ -486,6 +489,7 @@ def _resolve_bank_id_template(template: str, fallback: str, **placeholders: str)
       {workspace} — Hermes workspace name (from agent_workspace)
       {platform}  — "cli", "telegram", "discord", etc.
       {user}      — platform user id (gateway sessions)
+      {identity}  — canonical real-user identity slug
       {session}   — current session id
 
     Missing/empty placeholders are rendered as the empty string and then
@@ -509,6 +513,113 @@ def _resolve_bank_id_template(template: str, fallback: str, **placeholders: str)
         rendered = rendered.replace("__", "_")
     rendered = rendered.strip("-_")
     return rendered or fallback
+
+
+def _validate_identity_slug(identity: str) -> str:
+    """Return a canonical identity slug or raise on invalid config.
+
+    Unlike other bank template placeholders, identity is user-authored routing
+    data. Silently sanitizing it can hide configuration mistakes and route
+    memories to an unexpected bank.
+    """
+    slug = str(identity or "").strip()
+    if not _IDENTITY_SLUG_RE.fullmatch(slug):
+        raise ValueError(
+            f"Invalid Hindsight identity slug {identity!r}; expected "
+            "^[a-z0-9][a-z0-9_-]{0,63}$"
+        )
+    return slug
+
+
+def _validate_identity_alias_key(key: str) -> str:
+    """Validate a platform:user_id alias key."""
+    normalized = str(key or "").strip()
+    if ":" not in normalized:
+        raise ValueError(
+            f"Invalid Hindsight identity alias key {key!r}; expected platform:user_id"
+        )
+    platform, user_id = normalized.split(":", 1)
+    if not platform.strip() or not user_id.strip():
+        raise ValueError(
+            f"Invalid Hindsight identity alias key {key!r}; expected non-empty platform and user_id"
+        )
+    return f"{platform.strip()}:{user_id.strip()}"
+
+
+def _normalize_identity_aliases(value: Any, *, source: str) -> dict[str, str]:
+    """Validate and normalize identity_aliases config."""
+    if value in (None, ""):
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"Hindsight {source} identity_aliases must be an object")
+    aliases: dict[str, str] = {}
+    for raw_key, raw_identity in value.items():
+        key = _validate_identity_alias_key(str(raw_key))
+        aliases[key] = _validate_identity_slug(str(raw_identity))
+    return aliases
+
+
+def _resolve_identity_aliases_file(path_value: Any) -> tuple[Any, bool]:
+    """Resolve identity_aliases_file to an absolute path.
+
+    Returns (path, explicit). Relative paths are resolved under Hermes root so
+    profile-scoped agents can share a single root identity map.
+    """
+    from pathlib import Path
+
+    explicit = bool(str(path_value or "").strip())
+    raw = str(path_value or "identity_aliases.json").strip()
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = get_default_hermes_root() / path
+    return path, explicit
+
+
+def _load_identity_aliases_file(path_value: Any, *, required: bool) -> dict[str, str]:
+    """Load shared identity aliases from JSON.
+
+    Missing optional files are ignored; missing required files are config
+    errors. The file format is {"version": 1, "aliases": {...}, ...}.
+    """
+    path, explicit = _resolve_identity_aliases_file(path_value)
+    if not path.exists():
+        if required or explicit:
+            raise ValueError(f"Hindsight identity_aliases_file not found: {path}")
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Failed to read Hindsight identity_aliases_file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Hindsight identity_aliases_file {path} must contain a JSON object")
+    return _normalize_identity_aliases(data.get("aliases"), source=str(path))
+
+
+def _resolve_canonical_identity(
+    config: dict[str, Any],
+    *,
+    platform: str,
+    user_id: str,
+    required: bool,
+) -> str:
+    """Resolve platform:user_id to a canonical identity slug."""
+    shared_aliases = _load_identity_aliases_file(
+        config.get("identity_aliases_file"),
+        required=False,
+    )
+    inline_aliases = _normalize_identity_aliases(
+        config.get("identity_aliases"),
+        source="inline",
+    )
+    aliases = {**shared_aliases, **inline_aliases}
+    if required and not aliases:
+        raise ValueError(
+            "Hindsight bank_id_template uses {identity}, but no identity aliases are configured"
+        )
+    lookup_key = f"{str(platform or '').strip()}:{str(user_id or '').strip()}"
+    if lookup_key in aliases:
+        return aliases[lookup_key]
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -541,6 +652,9 @@ class HindsightMemoryProvider(MemoryProvider):
         self._thread_id = ""
         self._agent_identity = ""
         self._agent_workspace = ""
+        self._canonical_identity = ""
+        self._identity_disabled = False
+        self._identity_disabled_reason = ""
         self._turn_index = 0
         self._client = None
         self._timeout = _DEFAULT_TIMEOUT
@@ -599,6 +713,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._bank_mission = ""
         self._bank_retain_mission: str | None = None
         self._bank_id_template = ""
+        self._unknown_identity_policy = "strict"
 
     @property
     def name(self) -> str:
@@ -858,7 +973,10 @@ class HindsightMemoryProvider(MemoryProvider):
             {"key": "llm_api_key", "description": "LLM API key (optional for openai_compatible)", "secret": True, "env_var": "HINDSIGHT_LLM_API_KEY", "when": {"mode": "local_embedded"}},
             {"key": "llm_model", "description": "LLM model", "default": "gpt-4o-mini", "default_from": {"field": "llm_provider", "map": _PROVIDER_DEFAULT_MODELS}, "when": {"mode": "local_embedded"}},
             {"key": "bank_id", "description": "Memory bank name (static fallback when bank_id_template is unset)", "default": "hermes"},
-            {"key": "bank_id_template", "description": "Optional template to derive bank_id dynamically. Placeholders: {profile}, {workspace}, {platform}, {user}, {session}. Example: hermes-{profile}", "default": ""},
+            {"key": "bank_id_template", "description": "Optional template to derive bank_id dynamically. Placeholders: {profile}, {workspace}, {platform}, {user}, {identity}, {session}. Example: membank-{identity}", "default": ""},
+            {"key": "identity_aliases_file", "description": "Optional shared identity map file. Relative paths resolve under Hermes root. Defaults to identity_aliases.json when bank_id_template uses {identity}.", "default": ""},
+            {"key": "identity_aliases", "description": "Inline identity aliases that merge over the shared file. Keys are platform:user_id, values are canonical identity slugs.", "default": {}},
+            {"key": "unknown_identity_policy", "description": "Behavior when bank_id_template uses {identity} but no alias matches. First version supports strict only.", "default": "strict", "choices": ["strict"]},
             {"key": "bank_mission", "description": "Mission/purpose description for the memory bank"},
             {"key": "bank_retain_mission", "description": "Custom extraction prompt for memory retention"},
             {"key": "recall_budget", "description": "Recall thoroughness", "default": "mid", "choices": ["low", "mid", "high"]},
@@ -1123,6 +1241,9 @@ class HindsightMemoryProvider(MemoryProvider):
         self._thread_id = str(kwargs.get("thread_id") or "").strip()
         self._agent_identity = str(kwargs.get("agent_identity") or "").strip()
         self._agent_workspace = str(kwargs.get("agent_workspace") or "").strip()
+        self._canonical_identity = ""
+        self._identity_disabled = False
+        self._identity_disabled_reason = ""
         self._turn_index = 0
         self._session_turns = []
         self._last_retained_turn_count = 0
@@ -1156,6 +1277,36 @@ class HindsightMemoryProvider(MemoryProvider):
         banks = cfg_get(self._config, "banks", "hermes", default={})
         static_bank_id = self._config.get("bank_id") or banks.get("bankId", "hermes")
         self._bank_id_template = self._config.get("bank_id_template", "") or ""
+        self._unknown_identity_policy = str(
+            self._config.get("unknown_identity_policy") or "strict"
+        ).strip() or "strict"
+        if self._unknown_identity_policy not in _VALID_UNKNOWN_IDENTITY_POLICIES:
+            raise ValueError(
+                f"Invalid Hindsight unknown_identity_policy {self._unknown_identity_policy!r}; "
+                "supported values: strict"
+            )
+        uses_identity_template = "{identity}" in self._bank_id_template
+        if uses_identity_template:
+            self._canonical_identity = _resolve_canonical_identity(
+                self._config,
+                platform=self._platform,
+                user_id=self._user_id,
+                required=True,
+            )
+            if not self._canonical_identity:
+                self._identity_disabled = True
+                self._identity_disabled_reason = (
+                    "Hindsight memory disabled: platform user is not mapped "
+                    "to a canonical identity"
+                )
+                self._auto_recall = False
+                self._auto_retain = False
+                logger.warning(
+                    "Hindsight identity unresolved: platform=%s user_id=%s policy=%s; provider disabled for this session",
+                    self._platform,
+                    self._user_id,
+                    self._unknown_identity_policy,
+                )
         self._bank_id = _resolve_bank_id_template(
             self._bank_id_template,
             fallback=static_bank_id,
@@ -1163,6 +1314,7 @@ class HindsightMemoryProvider(MemoryProvider):
             workspace=self._agent_workspace,
             platform=self._platform,
             user=self._user_id,
+            identity=self._canonical_identity,
             session=self._session_id,
         )
         budget = self._config.get("recall_budget") or self._config.get("budget") or banks.get("budget", "mid")
@@ -1218,6 +1370,9 @@ class HindsightMemoryProvider(MemoryProvider):
         self._recall_prompt_preamble = self._config.get("recall_prompt_preamble", "")
         self._recall_max_input_chars = int(self._config.get("recall_max_input_chars", 800))
         self._retain_async = self._config.get("retain_async", True)
+        if self._identity_disabled:
+            self._auto_recall = False
+            self._auto_retain = False
 
         _client_version = "unknown"
         try:
@@ -1284,6 +1439,11 @@ class HindsightMemoryProvider(MemoryProvider):
             t.start()
 
     def system_prompt_block(self) -> str:
+        if self._identity_disabled:
+            return (
+                "# Hindsight Memory\n"
+                f"Disabled. {self._identity_disabled_reason}."
+            )
         if self._memory_mode == "context":
             return (
                 f"# Hindsight Memory\n"
@@ -1306,6 +1466,9 @@ class HindsightMemoryProvider(MemoryProvider):
         )
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
+        if self._identity_disabled:
+            logger.debug("Prefetch: skipped (%s)", self._identity_disabled_reason)
+            return ""
         if self._prefetch_thread and self._prefetch_thread.is_alive():
             logger.debug("Prefetch: waiting for background thread to complete")
             self._prefetch_thread.join(timeout=3.0)
@@ -1324,6 +1487,9 @@ class HindsightMemoryProvider(MemoryProvider):
         return f"{header}\n\n{result}"
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
+        if self._identity_disabled:
+            logger.debug("Prefetch: skipped (%s)", self._identity_disabled_reason)
+            return
         if self._memory_mode == "tools":
             logger.debug("Prefetch: skipped (tools-only mode)")
             return
@@ -1409,6 +1575,8 @@ class HindsightMemoryProvider(MemoryProvider):
             metadata["thread_id"] = self._thread_id
         if self._agent_identity:
             metadata["agent_identity"] = self._agent_identity
+        if self._canonical_identity:
+            metadata["canonical_identity"] = self._canonical_identity
         return metadata
 
     def _build_retain_kwargs(
@@ -1450,6 +1618,9 @@ class HindsightMemoryProvider(MemoryProvider):
         """
         if not self._auto_retain:
             logger.debug("sync_turn: skipped (auto_retain disabled)")
+            return
+        if self._identity_disabled:
+            logger.debug("sync_turn: skipped (%s)", self._identity_disabled_reason)
             return
         if self._shutting_down.is_set():
             logger.debug("sync_turn: skipped (shutting down)")
@@ -1536,11 +1707,15 @@ class HindsightMemoryProvider(MemoryProvider):
             self._last_retained_turn_count = len(self._session_turns)
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
+        if self._identity_disabled:
+            return []
         if self._memory_mode == "context":
             return []
         return [RETAIN_SCHEMA, RECALL_SCHEMA, REFLECT_SCHEMA]
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
+        if self._identity_disabled:
+            return tool_error(self._identity_disabled_reason)
         if tool_name == "hindsight_retain":
             content = args.get("content", "")
             if not content:
